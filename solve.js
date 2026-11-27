@@ -1,26 +1,13 @@
-// solve.js — a fast drop-in for makefun-diff 1.0.0.
+// v10 — candidate: v8 + fused tokenize/intern on split parts (no per-line
+// '\n' copies) + narrow fast loop (one redundant UNDEF check dropped).
 //
-// Returns exactly makefun-diff 1.0.0's answer for every input: its patch of
-// { old, new }, two texts, as one JSON string. The rule (the house
-// baseline's index.js states it in its header): lines are cut after every
-// "\n"; the common prefix of lines is kept, then the common suffix of what
-// is left; between them Myers's greedy search from the first lines, which
-// keeps on each diagonal the path reaching furthest into the old text and,
-// when a deletion and an insertion reach the same point, the deletion's,
-// never moves past either text's end, prunes no edge diagonal, and follows
-// every run of lines equal in both as far as it goes; the first path to
-// reach both ends is the script.
-//
-// The reference search keeps a linked list of path components per diagonal
-// and allocates a path object per (d, k) visit, which is where its CPU time
-// goes. This file runs the same search, the same tie-break, the same
-// no-pruning rule and the same snake rule, but on flat integer arrays: lines
-// are interned to ids once, and one integer per (d, k) — one small array per
-// depth — holds the furthest old-line count reached after the snake, so the
-// search is a tight integer loop — one trace read per visit, the snake
-// inlined — and the script is rebuilt by walking that trace back. Nothing
-// is cached from one case to the next: every run() call interns and
-// searches fresh.
+// Lines are the split parts of each text: a line's text is parts[i], and it
+// ends with "\n" exactly when i is before the split's last part (only the
+// last line of a text can lack one). Two lines are equal only when their
+// parts are equal AND their newline-ness matches, so a bare last line is
+// interned under the key '\n' + part: split parts never contain '\n', so
+// that key can never collide with a newline-terminated line's key, and two
+// bare lines share it exactly when their parts match.
 
 /** The patch's first word. */
 const FORMAT = 'makefun-diff/1';
@@ -32,31 +19,6 @@ const CONTEXT = 3;
 const KEEP = '=';
 const DELETE = '-';
 const INSERT = '+';
-
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text) {
-  const parts = text.split('\n');
-  const lines = [];
-  const last = parts.length - 1;
-  for (let i = 0; i < last; i++) lines.push(parts[i] + '\n');
-  if (parts[last] !== '') lines.push(parts[last]);
-  return lines;
-}
-
-/** Each line's integer id, equal lines sharing one id (one map for both texts). */
-function intern(lines, map) {
-  const ids = new Int32Array(lines.length);
-  for (let i = 0; i < lines.length; i++) {
-    const s = lines[i];
-    let id = map.get(s);
-    if (id === undefined) {
-      id = map.size;
-      map.set(s, id);
-    }
-    ids[i] = id;
-  }
-  return ids;
-}
 
 /**
  * The runs of the edit script of a into b: [{ kind, count }], in order.
@@ -73,14 +35,18 @@ function editRuns(a, b) {
   if (m === 0) return [{ kind: DELETE, count: n }];
 
   // One trace entry per (d, k), kept as one array per layer.
-  const wide = n > 65534;
-  const UNDEF = wide ? -1 : 0xffff;
+  // Narrow (both middles fit in 16 bits): UNDEF is 0xffff, which is larger
+  // than any reachable old count, so `delPrev < n` alone rejects a dead
+  // deletion predecessor — the `delPrev !== UNDEF` check is redundant.
+  // Wide: Int32 layers, UNDEF -1, full checks.
+  const narrow = n <= 65534 && m <= 65534;
+  const UNDEF = narrow ? 0xffff : -1;
   const layers = [];
-  const mkLayer = (d) => (wide ? new Int32Array(2 * d + 1) : new Uint16Array(2 * d + 1));
+  const mkLayer = (d) => (narrow ? new Uint16Array(2 * d + 1) : new Int32Array(2 * d + 1));
 
   // d = 0: the snake from (0, 0) on diagonal 0.
   let x0 = 0;
-  while (x0 < n && x0 < m && a[x0] === b[x0]) x0++;
+  while (x0 < n && a[x0] === b[x0]) x0++;
   const layer0 = mkLayer(0);
   layer0[0] = x0;
   layers.push(layer0);
@@ -94,14 +60,16 @@ function editRuns(a, b) {
     for (let j = 0; j <= d; j++) {
       const k = 2 * j - d;
       const insPrev = j < d ? prev[2 * j] : UNDEF;
-      const delOK = delPrev !== UNDEF && delPrev < n;
+      const delOK = narrow ? delPrev < n : delPrev !== UNDEF && delPrev < n;
       const insOK = insPrev !== UNDEF && insPrev - k <= m;
       if (delOK || insOK) {
         let x;
         if (delOK && (!insOK || delPrev >= insPrev - 1)) x = delPrev + 1;
         else x = insPrev;
         let y = x - k;
-        while (x < n && y < m && a[x] === b[y]) {
+        // One bound suffices: past the new text's end b[y] is undefined,
+        // and a[x] is a number, so the equality fails there on its own.
+        while (x < n && a[x] === b[y]) {
           x++;
           y++;
         }
@@ -185,23 +153,58 @@ function editRuns(a, b) {
   return runs;
 }
 
+/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
+function written(op, part, hasNL) {
+  return hasNL ? op + part + '\n' : op + part + '\n%\n';
+}
+
 /** make.fun's own patch of input.old into input.new (the header's rule). */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const a = tokenize(input.old);
-  const b = tokenize(input.new);
-  const n = a.length;
-  const m = b.length;
-  // The common prefix, then the common suffix of what is left.
+  // Split parts; line i ends with "\n" exactly when i is before the last
+  // part. The line count is the part count, minus one when the text ends
+  // with "\n" (its last part is the empty tail, not a line).
+  const ap = input.old.split('\n');
+  const bp = input.new.split('\n');
+  const aLast = ap.length - 1;
+  const bLast = bp.length - 1;
+  const n = ap[aLast] === '' ? aLast : ap.length;
+  const m = bp[bLast] === '' ? bLast : bp.length;
+  // The common prefix, then the common suffix of what is left. Lines are
+  // equal only when their parts match and their newline-ness matches.
   let prefix = 0;
-  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
+  while (prefix < n && prefix < m && ap[prefix] === bp[prefix] && (prefix < aLast) === (prefix < bLast)) prefix++;
   let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+  while (suffix < n - prefix && suffix < m - prefix && ap[n - 1 - suffix] === bp[m - 1 - suffix] && (n - 1 - suffix < aLast) === (m - 1 - suffix < bLast)) suffix++;
+  // Intern only the middle of each text into ids, one map for both so equal
+  // lines share one id. A bare last line is keyed '\n' + part.
   const map = new Map();
-  const ai = intern(a, map).subarray(prefix, n - suffix);
-  const bi = intern(b, map).subarray(prefix, m - suffix);
+  const aMid = n - suffix - prefix;
+  const bMid = m - suffix - prefix;
+  const ai = new Int32Array(aMid);
+  for (let i = 0; i < aMid; i++) {
+    const idx = prefix + i;
+    const s = idx < aLast ? ap[idx] : '\n' + ap[idx];
+    let id = map.get(s);
+    if (id === undefined) {
+      id = map.size;
+      map.set(s, id);
+    }
+    ai[i] = id;
+  }
+  const bi = new Int32Array(bMid);
+  for (let i = 0; i < bMid; i++) {
+    const idx = prefix + i;
+    const s = idx < bLast ? bp[idx] : '\n' + bp[idx];
+    let id = map.get(s);
+    if (id === undefined) {
+      id = map.size;
+      map.set(s, id);
+    }
+    bi[i] = id;
+  }
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
   runs.push(...editRuns(ai, bi));
@@ -255,12 +258,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) { const l = a[at]; out.push(l.endsWith('\n') ? KEEP + l : KEEP + l + '\n%\n'); }
-      for (let i = 0; i < c.dels; i++) { const l = a[c.o + i]; out.push(l.endsWith('\n') ? DELETE + l : DELETE + l + '\n%\n'); }
-      for (let i = 0; i < c.ins; i++) { const l = b[c.p + i]; out.push(l.endsWith('\n') ? INSERT + l : INSERT + l + '\n%\n'); }
+      for (; at < c.o; at++) out.push(written(KEEP, ap[at], at < aLast));
+      for (let i = 0; i < c.dels; i++) out.push(written(DELETE, ap[c.o + i], c.o + i < aLast));
+      for (let i = 0; i < c.ins; i++) out.push(written(INSERT, bp[c.p + i], c.p + i < bLast));
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) { const l = a[at]; out.push(l.endsWith('\n') ? KEEP + l : KEEP + l + '\n%\n'); }
+    for (; at < oldEnd; at++) out.push(written(KEEP, ap[at], at < aLast));
   }
   return out.join('');
 }

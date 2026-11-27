@@ -16,7 +16,7 @@ node main.ts
 
 ## How it is fast
 
-The reference Myers search keeps a linked list of path components per diagonal and allocates a path object per (d, k) visit. `solve.js` runs the same greedy search — same deletion-on-tie rule, same no-pruning rule, same snake rule — but on flat integer arrays: lines are interned to ids once, and one `Int32` per (d, k) holds the furthest old-line count reached after the snake, so the search is a tight integer loop and the script is rebuilt by walking that trace back. A per-diagonal snake memo skips re-walking a run of equal lines a previous snake already verified. Nothing is cached from one case to the next.
+The reference Myers search keeps a linked list of path components per diagonal and allocates a path object per (d, k) visit. `solve.js` runs the same greedy search — same deletion-on-tie rule, same no-pruning rule, same snake rule — but on flat integer arrays: lines are split once and interned to ids in a single fused pass (a bare last line is keyed apart from the same text with a newline, so the two are never confused), and one `Uint16` per (d, k) holds the furthest old-line count reached after the snake, so the search is a tight integer loop and the script is rebuilt by walking that trace back. Nothing is cached from one case to the next.
 
 ---
 
