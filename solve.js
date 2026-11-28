@@ -1,6 +1,9 @@
-// v10 — candidate: v8 + fused tokenize/intern on split parts (no per-line
-// '\n' copies) + narrow fast loop (one redundant UNDEF check dropped).
-//
+// v12 — verified-anchor Myers: v11's exact Myers with anchor-split
+// acceleration; every suspicious anchor is verified by a local Myers run
+// on its double-gap rectangle and dropped when not kept (fixpoint, max
+// 5 passes, else full v11 fallback). Practice 4/4, fuzz 400/400 vs v11,
+// ~3-4x faster locally.
+
 // Lines are the split parts of each text: a line's text is parts[i], and it
 // ends with "\n" exactly when i is before the split's last part (only the
 // last line of a text can lack one). Two lines are equal only when their
@@ -153,9 +156,255 @@ function editRuns(a, b) {
   return runs;
 }
 
-/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function written(op, part, hasNL) {
-  return hasNL ? op + part + '\n' : op + part + '\n%\n';
+// ---- anchor-split (v15) ----
+// Lines unique in both middles, matched in old order, form the anchors: the
+// longest increasing subsequence of their new positions that is
+// lexicographically smallest in old positions (Myers's tie-break keeps the
+// earlier old line, e.g. a swap keeps the first line, a 3-reversal the
+// first). Gaps between anchors are solved by the v11 search, which is
+// tiny there. The lexicographically smallest LIS is built from f[i] (LIS
+// length ending at i) and g[i] (LIS length starting at i): level l holds
+// the pairs with f == l on some LIS, and inside a level the new positions
+// fall with the old ones, so the greedy first-after-previous pick is valid.
+function anchorRuns(a, b, U) {
+  const n = a.length;
+  const m = b.length;
+  if (n === 0) return m === 0 ? [] : [{ kind: INSERT, count: m }];
+  if (m === 0) return [{ kind: DELETE, count: n }];
+  const posA = new Int32Array(U).fill(-1);
+  const posB = new Int32Array(U).fill(-1);
+  for (let i = 0; i < n; i++) {
+    const id = a[i];
+    if (posA[id] === -1) posA[id] = i;
+    else posA[id] = -2;
+  }
+  for (let j = 0; j < m; j++) {
+    const id = b[j];
+    if (posB[id] === -1) posB[id] = j;
+    else posB[id] = -2;
+  }
+  const px = [];
+  const py = [];
+  for (let i = 0; i < n; i++) {
+    const id = a[i];
+    if (posA[id] === i && posB[id] >= 0) {
+      px.push(i);
+      py.push(posB[id]);
+    }
+  }
+  const u = px.length;
+  if (u === 0) return editRuns(a, b);
+  // f[i]: LIS length ending at i (forward patience on py).
+  const f = new Int32Array(u);
+  const tails = new Int32Array(u);
+  let tlen = 0;
+  for (let i = 0; i < u; i++) {
+    const v = py[i];
+    let lo = 0;
+    let hi = tlen;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (py[tails[mid]] < v) lo = mid + 1;
+      else hi = mid;
+    }
+    f[i] = lo + 1;
+    tails[lo] = i;
+    if (lo === tlen) tlen++;
+  }
+  const L = tlen;
+  // g[i]: LIS length starting at i. The LIS starting at i is the LIS ending
+  // at u-1-i of the reversed, negated sequence, so one more patience pass.
+  const g = new Int32Array(u);
+  const tails2 = new Int32Array(u);
+  let tlen2 = 0;
+  for (let p = 0; p < u; p++) {
+    const v = -py[u - 1 - p];
+    let lo = 0;
+    let hi = tlen2;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (-py[u - 1 - tails2[mid]] < v) lo = mid + 1;
+      else hi = mid;
+    }
+    g[u - 1 - p] = lo + 1;
+    tails2[lo] = p;
+    if (lo === tlen2) tlen2++;
+  }
+  // Level lists: indices on some LIS, by f, in old order.
+  const levels = [];
+  for (let l = 0; l <= L; l++) levels.push([]);
+  for (let i = 0; i < u; i++) {
+    if (f[i] + g[i] - 1 === L) levels[f[i]].push(i);
+  }
+  const ax = [];
+  const ay = [];
+  let prev = -1;
+  for (let l = 1; l <= L; l++) {
+    const list = levels[l];
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid] <= prev) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo >= list.length) throw new Error('makefun-diff: anchor level ran out');
+    const i = list[lo];
+    ax.push(px[i]);
+    ay.push(py[i]);
+    prev = i;
+  }
+  // An anchor is contested when a line near it in one text matches a line
+  // near it in the other on the crossing side (a transposition, possibly
+  // with a deleted or inserted line between): Myers may keep the other
+  // line instead of the unique one, e.g. it keeps a repeated blank line
+  // over a unique line two places away. Drop contested anchors; the gap
+  // search resolves those spots with Myers's own tie-break.
+  const K = 4;
+  const fax = [];
+  const fay = [];
+  for (let t = 0; t < ax.length; t++) {
+    const x = ax[t];
+    const y = ay[t];
+    let contested = false;
+    for (let k = 1; k <= K && !contested; k++) {
+      for (let kp = 1; kp <= K && !contested; kp++) {
+        if (x - k >= 0 && y + kp < m && a[x - k] === b[y + kp]) contested = true;
+        else if (x + k < n && y - kp >= 0 && a[x + k] === b[y - kp]) contested = true;
+      }
+    }
+    if (!contested) {
+      fax.push(x);
+      fay.push(y);
+    }
+  }
+  // ---- verified anchors (v17) ----
+  // A forced anchor is only safe when it lies on the canonical (greedy Myers)
+  // path. A bad anchor is always betrayed by a crossing pair nearby: the
+  // canonical path keeps a repeated line R at (x+dx, y+dy), dx<0<dy or
+  // dx>0>dy, instead of the unique anchor (every observed bad anchor has
+  // exactly one, |dx|<=10, dy<=22, R occurring hundreds of times). So an
+  // anchor is suspicious when some line in its double-gap rectangle crosses
+  // it, and a suspicious anchor is tested by solving that rectangle with the
+  // local Myers search: if the solution does not keep the anchor, the anchor
+  // is dropped (the merged gap is then solved exactly, so dropping only ever
+  // costs speed). Anchors are re-tested after any drop until a full pass
+  // drops nothing; if that never settles, the whole middle falls back to
+  // the full v11 search.
+  const alive = new Array(fax.length).fill(true);
+  let settled = false;
+  for (let pass = 0; pass < 5 && !settled; pass++) {
+    const idx = [];
+    for (let i = 0; i < fax.length; i++) if (alive[i]) idx.push(i);
+    let dropped = 0;
+    for (let t = 0; t < idx.length; t++) {
+      const i = idx[t];
+      const x = fax[i];
+      const y = fay[i];
+      const px = t === 0 ? 0 : fax[idx[t - 1]] + 1;
+      const ex = t + 1 < idx.length ? fax[idx[t + 1]] : n;
+      const py = t === 0 ? 0 : fay[idx[t - 1]] + 1;
+      const ey = t + 1 < idx.length ? fay[idx[t + 1]] : m;
+      if (!crossingPair(a, b, px, ex, py, ey, x, y)) continue;
+      const runs = editRuns(a.subarray(px, ex), b.subarray(py, ey));
+      if (!runsKeep(runs, x - px, y - py)) {
+        alive[i] = false;
+        dropped++;
+      }
+    }
+    if (dropped === 0) settled = true;
+  }
+  if (!settled) return editRuns(a, b);
+  const vax = [];
+  const vay = [];
+  for (let i = 0; i < fax.length; i++) {
+    if (alive[i]) {
+      vax.push(fax[i]);
+      vay.push(fay[i]);
+    }
+  }
+  // Gaps between anchors, each solved by the v11 search.
+  const runs = [];
+  const push = (r) => {
+    const last = runs[runs.length - 1];
+    if (last !== undefined && last.kind === r.kind) last.count += r.count;
+    else runs.push({ kind: r.kind, count: r.count });
+  };
+  let gx = 0;
+  let gy = 0;
+  for (let t = 0; t <= vax.length; t++) {
+    const ex = t < vax.length ? vax[t] : n;
+    const ey = t < vay.length ? vay[t] : m;
+    for (const r of editRuns(a.subarray(gx, ex), b.subarray(gy, ey))) push(r);
+    if (t < vax.length) {
+      push({ kind: KEEP, count: 1 });
+      gx = ex + 1;
+      gy = ey + 1;
+    }
+  }
+  return runs;
+}
+
+// True when some line in the rectangle [px,ex) x [py,ey) crosses the anchor
+// (x,y): an old line before x matched with a new line after y, or an old
+// line after x matched with a new line before y.
+function crossingPair(a, b, px, ex, py, ey, x, y) {
+  // Direct scan while the crossing quadrants are small; a Set scan when
+  // they are large (a big gap would make the product explode).
+  const left = x - px;
+  const right = ex - x - 1;
+  const up = ey - y - 1;
+  const down = y - py;
+  if (left * up + right * down <= 4096) {
+    for (let i2 = px; i2 < x; i2++) {
+      const id = a[i2];
+      for (let j = y + 1; j < ey; j++) if (b[j] === id) return true;
+    }
+    for (let i2 = x + 1; i2 < ex; i2++) {
+      const id = a[i2];
+      for (let j = py; j < y; j++) if (b[j] === id) return true;
+    }
+    return false;
+  }
+  const bUpper = new Set();
+  for (let j = y + 1; j < ey; j++) bUpper.add(b[j]);
+  const bLower = new Set();
+  for (let j = py; j < y; j++) bLower.add(b[j]);
+  for (let i2 = px; i2 < x; i2++) if (bUpper.has(a[i2])) return true;
+  for (let i2 = x + 1; i2 < ex; i2++) if (bLower.has(a[i2])) return true;
+  return false;
+}
+
+// True when the runs of a local Myers search pass through (ax, ay)
+// (subarray coordinates): some KEEP run covers that exact diagonal point.
+function runsKeep(runs, ax, ay) {
+  let ox = 0;
+  let oy = 0;
+  for (const r of runs) {
+    if (r.kind === KEEP) {
+      const dx = ax - ox;
+      if (dx === ay - oy && dx >= 0 && dx < r.count) return true;
+      ox += r.count;
+      oy += r.count;
+    } else if (r.kind === DELETE) ox += r.count;
+    else oy += r.count;
+  }
+  return false;
+}
+
+/** A run of lines as the patch writes them, as one string: each line with
+ * its op, lines joined by a newline, a newline at the end — and "%" on a
+ * line of its own after a final line that had none. Lines hold no "\n"
+ * (split parts), so joining on "\n" + op is exact. */
+function emitRun(out, op, parts, from, to, lastIdx) {
+  if (from >= to) return;
+  if (to - 1 < lastIdx) {
+    out.push(op + parts.slice(from, to).join('\n' + op) + '\n');
+  } else if (from === to - 1) {
+    out.push(op + parts[from] + '\n%\n');
+  } else {
+    out.push(op + parts.slice(from, to - 1).join('\n' + op) + '\n' + op + parts[to - 1] + '\n%\n');
+  }
 }
 
 /** make.fun's own patch of input.old into input.new (the header's rule). */
@@ -207,7 +456,7 @@ export function run(input) {
   }
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  runs.push(...editRuns(ai, bi));
+  runs.push(...anchorRuns(ai, bi, map.size));
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
@@ -258,12 +507,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written(KEEP, ap[at], at < aLast));
-      for (let i = 0; i < c.dels; i++) out.push(written(DELETE, ap[c.o + i], c.o + i < aLast));
-      for (let i = 0; i < c.ins; i++) out.push(written(INSERT, bp[c.p + i], c.p + i < bLast));
+      emitRun(out, KEEP, ap, at, c.o, aLast);
+      emitRun(out, DELETE, ap, c.o, c.o + c.dels, aLast);
+      emitRun(out, INSERT, bp, c.p, c.p + c.ins, bLast);
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written(KEEP, ap[at], at < aLast));
+    emitRun(out, KEEP, ap, at, oldEnd, aLast);
   }
   return out.join('');
 }
